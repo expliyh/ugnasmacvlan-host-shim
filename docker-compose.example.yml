@@ -20,12 +20,18 @@ services:
       SHIM: mac-host-shim
       # 留空则自动从 PARENT 上探测宿主 IPv4
       HOST_CIDR: ""
-      # 可选：给 shim 额外加一个独立地址
+      # 可选：给 shim 额外加一个独立地址（DNS 默认也监听这个地址）
       SHIM_IP: ""
       # 仅当网络不存在时才需要
       SUBNET: ""
       GATEWAY: ""
       RESYNC_INTERVAL: "30"
+      # 可选：开启 <容器名>.<DNS_DOMAIN> 自动解析；留空则关闭
+      DNS_DOMAIN: ""
+      # 监听地址，留空则取 SHIM_IP 的地址部分
+      DNS_LISTEN: ""
+      # 上游 DNS，留空则取默认路由网关
+      DNS_UPSTREAM: ""
     logging:
       driver: json-file
       options:

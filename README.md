@@ -64,6 +64,30 @@ docker compose up -d --build
 | `SHIM_IP` | 空 | 可选，给 shim 额外加一个独立地址 |
 | `SUBNET` / `GATEWAY` | 空 | 仅当网络不存在、需要自动创建时使用 |
 | `RESYNC_INTERVAL` | `30` | 兜底全量同步间隔（秒） |
+| `DNS_DOMAIN` | 空 | 开启 `<容器名>.$DNS_DOMAIN` 解析，留空关闭 |
+| `DNS_LISTEN` | 取 `SHIM_IP` | DNS 监听地址 |
+| `DNS_UPSTREAM` | 默认路由网关 | 其他域名转发给谁 |
+
+## 可选：自动 DNS
+
+设置 `DNS_DOMAIN`（如 `docker.example.com`）后，容器会内置一个 dnsmasq：
+
+- 监听 `DNS_LISTEN`（默认就是 shim 的地址，例如 `192.168.1.250:53`）
+- 按 Docker API 自动生成 `容器名.DNS_DOMAIN → 容器 IP` 的记录
+- 容器启停时自动增删，无需手工维护
+- 其他域名原样转发给 `DNS_UPSTREAM`
+
+例如：
+
+```bash
+nslookup homebox.docker.example.com 192.168.1.250
+# Address: 192.168.1.20
+```
+
+只对这个子域做权威解析，未知名返回 NXDOMAIN，不会污染上游。
+
+要让局域网设备都能用，需要在你的主 DNS（路由器 / AdGuard Home 等）上加一条**条件转发**：
+`*.docker.example.com` → `192.168.1.250`。
 
 ## 验证
 

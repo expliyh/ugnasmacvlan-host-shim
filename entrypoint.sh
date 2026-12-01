@@ -2,18 +2,8 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (C) 2026 expliyh
 #
-# macvlan-host-shim: 让 NAS 宿主机与 macvlan 容器双向互通
-#
-# 原理：
-#   macvlan 子接口和自己的父接口在 L2 上互相隔离，所以
-#     宿主 -> 容器、容器 -> 宿主 两个方向默认都不通。
-#   解决办法：
-#     1. 在父接口上再建一个 macvlan "shim" 接口；
-#     2. 把宿主的主 IP 也复制到 shim 上，这样容器 ARP 宿主时
-#        会拿到 shim 的 MAC，流量由兄弟接口承接；
-#     3. 给每个容器加 /32 路由指向 shim；
-#        如果系统有策略路由（如绿联 NAS 的 table_bridge0），
-#        这些 /32 也必须同步写进对应策略表，否则回包会被拉回父接口。
+# macvlan-host-shim: 让 NAS 宿主机与 macvlan 容器双向互通，
+# 并为 macvlan 容器自动提供 <容器名>.<DNS_DOMAIN> 的 DNS 记录。
 #
 # 运行要求：host network namespace + CAP_NET_ADMIN + docker.sock
 set -u
@@ -21,12 +11,16 @@ set -u
 PARENT="${PARENT:-}"                 # macvlan 的父接口，如 eth0 / br0 / bridge0（必填）
 NETWORK="${NETWORK:-macvlan}"        # 需要纳管的 docker macvlan 网络名
 SHIM="${SHIM:-mac-host-shim}"        # 宿主机侧 shim 接口名
-HOST_CIDR="${HOST_CIDR:-}"           # 要复制到 shim 上的宿主地址，如 192.168.1.10/24；留空则自动探测
-SHIM_IP="${SHIM_IP:-}"               # 可选：给 shim 额外加一个独立地址（如 192.168.1.250/32）
+HOST_CIDR="${HOST_CIDR:-}"           # 要复制到 shim 上的宿主地址，如 192.168.1.10/24；留空自动探测
+SHIM_IP="${SHIM_IP:-}"               # 可选：给 shim 额外加一个独立地址（也用于 DNS 监听）
 SUBNET="${SUBNET:-}"                 # 可选：网络不存在时用来创建
 GATEWAY="${GATEWAY:-}"
 RESYNC_INTERVAL="${RESYNC_INTERVAL:-30}"
 SOCK="${SOCK:-/var/run/docker.sock}"
+# DNS：留空则关闭；默认只对 docker.i.expli.top 这个子域做权威解析
+DNS_DOMAIN="${DNS_DOMAIN:-}"
+DNS_LISTEN="${DNS_LISTEN:-}"         # 默认取 SHIM_IP 的地址部分
+DNS_UPSTREAM="${DNS_UPSTREAM:-}"     # 默认取默认路由网关
 API="http://localhost"
 
 log() { echo "$(date '+%F %T') $*"; }
@@ -71,7 +65,6 @@ ensure_shim() {
   fi
 }
 
-# 返回所有非 main 的策略路由表（名字或数字都可以）
 policy_tables() {
   ip rule show 2>/dev/null \
     | sed -n 's/.*lookup \([^ ]*\).*/\1/p' \
@@ -79,7 +72,8 @@ policy_tables() {
     | sort -u
 }
 
-desired_ips() {
+# 输出 "容器名 IP"（只取指定 macvlan 网络上的容器）
+container_records() {
   api "$API/networks" \
     | jq -r --arg parent "$PARENT" --arg net "$NETWORK" \
         '.[] | select(.Driver=="macvlan")
@@ -89,10 +83,13 @@ desired_ips() {
     | while read -r n; do
         [ -n "$n" ] || continue
         api "$API/containers/json" \
-          | jq -r --arg n "$n" '.[] | (.NetworkSettings.Networks[$n].IPAddress // empty)' 2>/dev/null
+          | jq -r --arg n "$n" \
+              '.[] | "\(.Names[0] | ltrimstr("/")) \(.NetworkSettings.Networks[$n].IPAddress // empty)"' 2>/dev/null
       done \
-    | grep -E '^[0-9]+(\.[0-9]+){3}$' | sort -u
+    | awk '$2 ~ /^[0-9]+(\.[0-9]+){3}$/'
 }
+
+desired_ips() { container_records | awk '{print $2}' | sort -u; }
 
 routes_in() {
   tbl=$1
@@ -126,13 +123,73 @@ sync_table() {
   done
 }
 
+########## DNS ##########
+write_dns_conf() {
+  [ -n "$DNS_DOMAIN" ] || return 0
+  listen="$DNS_LISTEN"
+  if [ -z "$listen" ] && [ -n "$SHIM_IP" ]; then
+    listen="${SHIM_IP%%/*}"
+  fi
+  [ -n "$listen" ] || { log "DNS: 未设置 DNS_LISTEN 且 SHIM_IP 为空，跳过"; return 0; }
+
+  up="$DNS_UPSTREAM"
+  if [ -z "$up" ]; then
+    up=$(ip route show default 2>/dev/null | awk '{print $3; exit}')
+  fi
+  [ -n "$up" ] || up=223.5.5.5
+
+  mkdir -p /etc/dnsmasq.d
+  cat > /etc/dnsmasq.d/containers.conf <<EOF
+port=53
+listen-address=$listen
+bind-interfaces
+no-resolv
+no-hosts
+addn-hosts=/etc/dnsmasq.d/containers.hosts
+server=$up
+local=/$DNS_DOMAIN/
+cache-size=1000
+EOF
+  [ -f /etc/dnsmasq.d/containers.hosts ] || : > /etc/dnsmasq.d/containers.hosts
+}
+
+ensure_dns() {
+  [ -n "$DNS_DOMAIN" ] || return 0
+  write_dns_conf
+  if [ ! -s /run/dnsmasq-containers.pid ] || ! kill -0 "$(cat /run/dnsmasq-containers.pid 2>/dev/null)" 2>/dev/null; then
+    dnsmasq --conf-file=/etc/dnsmasq.d/containers.conf --pid-file=/run/dnsmasq-containers.pid 2>/dev/null \
+      && log "dnsmasq 已启动（$DNS_DOMAIN）" \
+      || log "dnsmasq 启动失败（53 端口被占用？）"
+  fi
+}
+
+sync_dns() {
+  [ -n "$DNS_DOMAIN" ] || return 0
+  tmp=/etc/dnsmasq.d/containers.hosts.new
+  : > "$tmp"
+  container_records | while read -r cname ip; do
+    [ -n "$cname" ] && [ -n "$ip" ] || continue
+    # 容器名规范化为 DNS 标签：小写、下划线转连字符
+    label=$(echo "$cname" | tr '[:upper:]' '[:lower:]' | tr '_' '-')
+    echo "$ip $label.$DNS_DOMAIN" >> "$tmp"
+  done
+  if ! cmp -s "$tmp" /etc/dnsmasq.d/containers.hosts 2>/dev/null; then
+    mv "$tmp" /etc/dnsmasq.d/containers.hosts
+    if [ -s /run/dnsmasq-containers.pid ]; then
+      kill -HUP "$(cat /run/dnsmasq-containers.pid)" 2>/dev/null && log "DNS 记录已更新"
+    fi
+  else
+    rm -f "$tmp"
+  fi
+}
+
 resync() {
   want=$(desired_ips) || return 0
   sync_table main
-  # 策略路由表：源地址为宿主 IP 的回包会走这里
   for tbl in $(policy_tables); do
     sync_table "$tbl"
   done
+  sync_dns
 }
 
 watch_events() {
@@ -155,7 +212,7 @@ if [ -z "$PARENT" ]; then
   exit 1
 fi
 
-log "starting: parent=$PARENT shim=$SHIM network=$NETWORK"
+log "starting: parent=$PARENT shim=$SHIM network=$NETWORK dns=${DNS_DOMAIN:-off}"
 
 i=0
 while [ $i -lt 20 ]; do
@@ -167,11 +224,13 @@ done
 detect_host_cidr
 ensure_network
 ensure_shim
+ensure_dns
 resync
 
 watch_events &
 while true; do
   sleep "$RESYNC_INTERVAL"
   ensure_shim
+  ensure_dns
   resync
 done
